@@ -1,0 +1,246 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user settings and active family pointer",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID" },
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "familyId": { "type": "string" },
+        "language": { "type": "string", "enum": ["bn", "en"] },
+        "bengaliNumerals": { "type": "boolean" },
+        "currency": { "type": "string", "enum": ["BDT", "USD"] },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["userId", "displayName", "language", "bengaliNumerals", "currency", "createdAt", "updatedAt"]
+    },
+    "Family": {
+      "title": "Family",
+      "description": "Shared family workspace metadata and authorized member UIDs",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "inviteCode": { "type": "string" },
+        "currency": { "type": "string", "enum": ["BDT", "USD"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "ownerId", "memberUids", "inviteCode", "currency", "createdAt", "updatedAt"]
+    },
+    "FamilyMember": {
+      "title": "FamilyMember",
+      "description": "Role and profile for a member inside a family",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string", "enum": ["OWNER", "ADMIN", "MEMBER", "VIEWER"] },
+        "joinedAtMs": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberUids", "userId", "name", "role", "joinedAtMs", "deleted", "createdAt", "updatedAt"]
+    },
+    "Account": {
+      "title": "Account",
+      "description": "Financial wallet or bank account storing balances in integer Poisha",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "name": { "type": "string" },
+        "accountType": { "type": "string", "enum": ["CASH", "BKASH", "NAGAD", "ROCKET", "BANK", "OTHER"] },
+        "openingBalancePoisha": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberUids", "name", "accountType", "openingBalancePoisha", "deleted", "createdAt", "updatedAt"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Immutable-audited income, expense, transfer, savings, or debt ledger entry in integer Poisha",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "userId": { "type": "string" },
+        "type": { "type": "string", "enum": ["INCOME", "EXPENSE", "TRANSFER", "SAVINGS_IN", "SAVINGS_OUT", "LOAN_IN", "LOAN_OUT", "DEBT_PAYMENT"] },
+        "title": { "type": "string" },
+        "amountPoisha": { "type": "integer" },
+        "categoryId": { "type": "string" },
+        "subcategory": { "type": "string" },
+        "accountId": { "type": "string" },
+        "toAccountId": { "type": "string" },
+        "memberName": { "type": "string" },
+        "paymentMethod": { "type": "string" },
+        "dateMs": { "type": "integer" },
+        "description": { "type": "string" },
+        "itemsSummary": { "type": "string" },
+        "recurring": { "type": "boolean" },
+        "deleted": { "type": "boolean" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberUids", "userId", "type", "title", "amountPoisha", "categoryId", "accountId", "dateMs", "deleted", "createdBy", "createdAt", "updatedAt"]
+    },
+    "GrocerySession": {
+      "title": "GrocerySession",
+      "description": "Saved multi-item grocery shopping session",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "title": { "type": "string" },
+        "shopName": { "type": "string" },
+        "purchasedBy": { "type": "string" },
+        "accountId": { "type": "string" },
+        "dateMs": { "type": "integer" },
+        "totalPoisha": { "type": "integer" },
+        "itemCount": { "type": "integer" },
+        "itemsJson": { "type": "string" },
+        "notes": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberUids", "title", "dateMs", "totalPoisha", "itemCount", "deleted", "createdAt", "updatedAt"]
+    },
+    "PriceHistory": {
+      "title": "PriceHistory",
+      "description": "Historical grocery unit price entry in Poisha",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "productName": { "type": "string" },
+        "category": { "type": "string" },
+        "unit": { "type": "string" },
+        "unitPricePoisha": { "type": "integer" },
+        "quantity": { "type": "number" },
+        "shopName": { "type": "string" },
+        "dateMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberUids", "productName", "unit", "unitPricePoisha", "quantity", "dateMs", "createdAt", "updatedAt"]
+    },
+    "Budget": {
+      "title": "Budget",
+      "description": "Monthly overall or category budget limit in Poisha",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "categoryId": { "type": "string" },
+        "monthKey": { "type": "string" },
+        "limitPoisha": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberUids", "categoryId", "monthKey", "limitPoisha", "deleted", "createdAt", "updatedAt"]
+    },
+    "SavingsGoal": {
+      "title": "SavingsGoal",
+      "description": "Family savings target and progress in Poisha",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "name": { "type": "string" },
+        "targetPoisha": { "type": "integer" },
+        "currentPoisha": { "type": "integer" },
+        "targetDateMs": { "type": "integer" },
+        "notes": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberUids", "name", "targetPoisha", "currentPoisha", "deleted", "createdAt", "updatedAt"]
+    },
+    "Debt": {
+      "title": "Debt",
+      "description": "Money borrowed/lent and repayment tracking in Poisha",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "direction": { "type": "string", "enum": ["BORROWED", "LENT", "LOAN_RECEIVED", "LOAN_GIVEN"] },
+        "personName": { "type": "string" },
+        "principalPoisha": { "type": "integer" },
+        "paidPrincipalPoisha": { "type": "integer" },
+        "paidInterestPoisha": { "type": "integer" },
+        "dateMs": { "type": "integer" },
+        "dueDateMs": { "type": "integer" },
+        "notes": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberUids", "direction", "personName", "principalPoisha", "paidPrincipalPoisha", "paidInterestPoisha", "dateMs", "deleted", "createdAt", "updatedAt"]
+    },
+    "Bill": {
+      "title": "Bill",
+      "description": "Recurring household bill reminder and payment status",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "title": { "type": "string" },
+        "category": { "type": "string" },
+        "amountPoisha": { "type": "integer" },
+        "dueDateMs": { "type": "integer" },
+        "schedule": { "type": "string", "enum": ["MONTHLY", "QUARTERLY", "YEARLY", "ONCE"] },
+        "paid": { "type": "boolean" },
+        "lastPaidMs": { "type": "integer" },
+        "accountId": { "type": "string" },
+        "notes": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "memberUids", "title", "category", "amountPoisha", "dueDateMs", "schedule", "paid", "deleted", "createdAt", "updatedAt"]
+    },
+    "Invitation": {
+      "title": "Invitation",
+      "description": "Single-use or active family join invitation",
+      "type": "object",
+      "properties": {
+        "familyId": { "type": "string" },
+        "familyName": { "type": "string" },
+        "inviteCode": { "type": "string" },
+        "role": { "type": "string", "enum": ["ADMIN", "MEMBER", "VIEWER"] },
+        "status": { "type": "string", "enum": ["active", "used", "revoked"] },
+        "createdBy": { "type": "string" },
+        "acceptedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["familyId", "familyName", "inviteCode", "role", "status", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "User profile and active family" },
+    "/families/{familyId}": { "schema": { "$ref": "#/entities/Family" }, "description": "Family workspace root" },
+    "/families/{familyId}/members/{memberId}": { "schema": { "$ref": "#/entities/FamilyMember" }, "description": "Family members" },
+    "/families/{familyId}/accounts/{accountId}": { "schema": { "$ref": "#/entities/Account" }, "description": "Wallets and bank accounts" },
+    "/families/{familyId}/transactions/{transactionId}": { "schema": { "$ref": "#/entities/Transaction" }, "description": "Financial ledger" },
+    "/families/{familyId}/grocerySessions/{sessionId}": { "schema": { "$ref": "#/entities/GrocerySession" }, "description": "Grocery sessions" },
+    "/families/{familyId}/priceHistory/{entryId}": { "schema": { "$ref": "#/entities/PriceHistory" }, "description": "Product price history" },
+    "/families/{familyId}/budgets/{budgetId}": { "schema": { "$ref": "#/entities/Budget" }, "description": "Monthly budgets" },
+    "/families/{familyId}/savingsGoals/{goalId}": { "schema": { "$ref": "#/entities/SavingsGoal" }, "description": "Savings goals" },
+    "/families/{familyId}/debts/{debtId}": { "schema": { "$ref": "#/entities/Debt" }, "description": "Debts and loans" },
+    "/families/{familyId}/bills/{billId}": { "schema": { "$ref": "#/entities/Bill" }, "description": "Recurring bills" },
+    "/invitations/{inviteCode}": { "schema": { "$ref": "#/entities/Invitation" }, "description": "Family invite codes" }
+  }
+}

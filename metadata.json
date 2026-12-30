@@ -1,0 +1,6 @@
+{
+  "name": "Family Finance",
+  "description": "Smart Bengali & English family finance manager for income, expenses, grocery price tracking, budgets, savings, debts, bills, offline sync, and AI insights.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
