@@ -9,9 +9,12 @@ import com.example.core.FinanceCategories
 import com.example.core.FinanceFormat
 import com.example.core.GroceryItemsCodec
 import com.example.core.GroceryLineDetail
+import com.example.core.NetworkMonitor
 import com.example.core.NotificationHelper
 import com.example.data.ai.AiChatTurn
 import com.example.data.ai.FamilyAiRepository
+import com.example.data.ai.LocalOfflineAiEngine
+import com.example.data.ai.NetworkUnavailableException
 import com.example.data.ai.ParsedTransactionDraft
 import com.example.data.local.AccountEntity
 import com.example.data.local.AppDatabase
@@ -40,6 +43,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -108,8 +113,17 @@ class FamilyFinanceViewModel(
     private val isGuestMode: Boolean = false
 ) : ViewModel() {
 
+    private val networkMonitor = NetworkMonitor(appContext)
+    val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
+
+    private val syncMutex = Mutex()
+    @Volatile private var pendingResyncRequested = false
+
     private fun canSyncFamily(familyId: String): Boolean =
         !isGuestMode && Firebase.auth.currentUser != null && familyId.isNotBlank() && familyId != "fam_local"
+
+    private fun shouldSyncNow(familyId: String): Boolean =
+        canSyncFamily(familyId) && networkMonitor.checkOnlineNow()
 
     private val canUseCloud: Boolean
         get() = canSyncFamily(prefs.value.activeFamilyId)
@@ -169,9 +183,17 @@ class FamilyFinanceViewModel(
         .flatMapLatest { fid -> if (fid.isBlank()) flowOf(emptyList()) else db.groceryDao().observeSessions(fid) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val priceHistory: StateFlow<List<PriceHistoryEntity>> = activeFamilyIdFlow
+    private val allTransactionsRaw: StateFlow<List<TransactionEntity>> = activeFamilyIdFlow
+        .flatMapLatest { fid -> if (fid.isBlank()) flowOf(emptyList()) else db.transactionDao().observeAllIncludingDeleted(fid) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val rawPriceHistory: StateFlow<List<PriceHistoryEntity>> = activeFamilyIdFlow
         .flatMapLatest { fid -> if (fid.isBlank()) flowOf(emptyList()) else db.groceryDao().observePriceHistory(fid) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val priceHistory: StateFlow<List<PriceHistoryEntity>> = combine(rawPriceHistory, allTransactionsRaw) { prices, allTxs ->
+        FinanceCalculator.filterActivePriceHistory(prices, allTxs)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val budgets: StateFlow<List<BudgetEntity>> = activeFamilyIdFlow
         .flatMapLatest { fid -> if (fid.isBlank()) flowOf(emptyList()) else db.budgetDao().observeAll(fid) }
@@ -265,6 +287,27 @@ class FamilyFinanceViewModel(
                 .collect { json ->
                     FinanceCategories.updateHiddenCategoryIds(json)
                 }
+        }
+        viewModelScope.launch {
+            var previouslyOnline = networkMonitor.isOnline.value
+            networkMonitor.isOnline.collect { online ->
+                val fid = prefs.value.activeFamilyId
+                if (!online) {
+                    if (canSyncFamily(fid)) {
+                        _syncState.value = SyncUiState.OFFLINE
+                    }
+                    previouslyOnline = false
+                } else {
+                    if (!previouslyOnline && canSyncFamily(fid)) {
+                        Log.i("Sync", "Internet restored; auto-syncing family $fid")
+                        if (txListenerJob?.isActive != true) {
+                            startRealtimeListener(fid)
+                        }
+                        syncFamily(fid, userInitiated = false, notifyIfUploaded = true)
+                    }
+                    previouslyOnline = true
+                }
+            }
         }
     }
 
@@ -501,7 +544,10 @@ class FamilyFinanceViewModel(
             members = db.familyMemberDao().getAllSnapshot(familyId).filter { !it.deleted },
             transactions = db.transactionDao().getAllSnapshot(familyId).filter { !it.deleted },
             groceries = db.groceryDao().getAllSessionsSnapshot(familyId).filter { !it.deleted },
-            priceHistory = db.groceryDao().getAllPricesSnapshot(familyId),
+            priceHistory = FinanceCalculator.filterActivePriceHistory(
+                db.groceryDao().getAllPricesSnapshot(familyId),
+                db.transactionDao().getAllSnapshot(familyId)
+            ),
             budgets = db.budgetDao().getAllSnapshot(familyId).filter { !it.deleted },
             goals = db.savingsDao().getAllGoalsSnapshot(familyId).filter { !it.deleted },
             savingsContributions = db.savingsDao().getAllContributionsSnapshot(familyId),
@@ -804,13 +850,39 @@ class FamilyFinanceViewModel(
         syncFamily(fid, userInitiated = true)
     }
 
-    private fun syncFamily(fid: String, userInitiated: Boolean = false) {
+    private fun syncFamily(fid: String, userInitiated: Boolean = false, notifyIfUploaded: Boolean = false) {
         if (!canSyncFamily(fid)) {
             _syncState.value = SyncUiState.OFFLINE
             _pendingSyncCount.value = 0
             return
         }
+        if (!networkMonitor.checkOnlineNow()) {
+            _syncState.value = SyncUiState.OFFLINE
+            if (userInitiated) {
+                _statusMessage.value = if (prefs.value.language == "bn") {
+                    "ইন্টারনেট সংযোগ নেই। অনলাইনে এলে অটো-সিঙ্ক হবে।"
+                } else {
+                    "Offline. Will auto-sync when back online."
+                }
+            }
+            viewModelScope.launch { runCatching { refreshPendingSyncCount(fid) } }
+            return
+        }
+        if (syncMutex.isLocked) {
+            pendingResyncRequested = true
+            return
+        }
         viewModelScope.launch {
+            syncMutex.withLock {
+                do {
+                    pendingResyncRequested = false
+                    performSyncPass(fid, userInitiated, notifyIfUploaded)
+                } while (pendingResyncRequested && canSyncFamily(fid) && networkMonitor.checkOnlineNow())
+            }
+        }
+    }
+
+    private suspend fun performSyncPass(fid: String, userInitiated: Boolean, notifyIfUploaded: Boolean) {
             _syncState.value = SyncUiState.SYNCING
             var uploadedCount = 0
             var failedUploads = 0
@@ -831,7 +903,7 @@ class FamilyFinanceViewModel(
                             else "Offline. Please retry sync later."
                         }
                     }
-                    return@launch
+                    return
                 }
                 val fam = famRes.getOrNull()
                 if (fam == null) {
@@ -844,7 +916,7 @@ class FamilyFinanceViewModel(
                             "Family not found in cloud. Sign out and sign in again."
                         }
                     }
-                    return@launch
+                    return
                 }
                 if (fam.memberUids.isNotEmpty()) {
                     _memberUids.value = fam.memberUids
@@ -919,6 +991,26 @@ class FamilyFinanceViewModel(
                 // Pull snapshot from Firestore -> Room WITHOUT overwriting newer/unsynced local edits
                 val pullRes = firestoreRepo.pullAllSubcollections(fid)
                 pullRes.onSuccess { snap ->
+                    // Clean up orphaned cloud priceHistory entries belonging to soft-deleted transactions
+                    val allLocalTxs = db.transactionDao().getAllSnapshot(fid)
+                    val deletedLocalExpenses = allLocalTxs.filter { it.deleted && it.type == TxType.EXPENSE }
+                    val remoteOrphanPrices = if (deletedLocalExpenses.isEmpty()) emptyList() else {
+                        snap.priceHistory.filter { fsPr ->
+                            val entity = PriceHistoryEntity(
+                                id = fsPr.id, familyId = fsPr.familyId, productName = fsPr.productName,
+                                category = fsPr.category, unit = fsPr.unit, unitPricePoisha = fsPr.unitPricePoisha,
+                                quantity = fsPr.quantity, shopName = fsPr.shopName, dateMs = fsPr.dateMs,
+                                updatedAtMs = fsPr.updatedAt?.toDate()?.time ?: fsPr.dateMs, syncStatus = SyncStatus.SYNCED
+                            )
+                            deletedLocalExpenses.any { dTx -> FinanceCalculator.priceMatchesTransaction(entity, dTx) } &&
+                                allLocalTxs.none { aTx -> !aTx.deleted && aTx.type == TxType.EXPENSE && FinanceCalculator.priceMatchesTransaction(entity, aTx) }
+                        }
+                    }
+                    val orphanIds = remoteOrphanPrices.map { it.id }.toSet()
+                    remoteOrphanPrices.forEach { orphan ->
+                        runCatching { firestoreRepo.deletePriceHistory(fid, orphan.id) }
+                        runCatching { db.groceryDao().deletePriceById(orphan.id) }
+                    }
                     val localMembers = db.familyMemberDao().getAllSnapshot(fid).associateBy { it.id }
                     val mergedMembers = snap.members.mapNotNull { fs ->
                         val remoteUpdated = fs.updatedAt?.toDate()?.time ?: fs.joinedAtMs
@@ -966,6 +1058,7 @@ class FamilyFinanceViewModel(
 
                     val localPrices = db.groceryDao().getAllPricesSnapshot(fid).associateBy { it.id }
                     val mergedPrices = snap.priceHistory.mapNotNull { fs ->
+                        if (fs.id in orphanIds) return@mapNotNull null
                         val remoteUpdated = fs.updatedAt?.toDate()?.time ?: fs.dateMs
                         val local = localPrices[fs.id]
                         if (local != null && local.syncStatus != SyncStatus.SYNCED && local.updatedAtMs >= remoteUpdated) return@mapNotNull null
@@ -1019,6 +1112,13 @@ class FamilyFinanceViewModel(
                             } else {
                                 "All data backed up to Google Cloud!"
                             }
+                        } else if (notifyIfUploaded && uploadedCount > 0) {
+                            val countStr = FinanceFormat.toLocalizedDigits(uploadedCount.toString(), prefs.value.bengaliNumerals)
+                            _statusMessage.value = if (prefs.value.language == "bn") {
+                                "অনলাইনে এসে অটো-সিঙ্ক সম্পন্ন ($countStr টি রেকর্ড)!"
+                            } else {
+                                "Auto-synced $uploadedCount pending change(s) to Google Cloud!"
+                            }
                         }
                     } else {
                         _syncState.value = SyncUiState.ERROR
@@ -1056,7 +1156,6 @@ class FamilyFinanceViewModel(
                     }
                 }
             }
-        }
     }
 
     private suspend fun ensureActiveFamilyId(): String {
@@ -1093,7 +1192,10 @@ class FamilyFinanceViewModel(
         description: String = "",
         itemsSummary: String = "",
         receiptUri: String = "",
-        recurring: Boolean = false
+        recurring: Boolean = false,
+        priceProductName: String? = null,
+        priceUnit: String = "Other",
+        priceQuantity: Double = 1.0
     ) {
         if (amountPoisha <= 0L) {
             _statusMessage.value = if (prefs.value.language == "bn") "সঠিক পরিমাণ লিখুন (০ এর বেশি)" else "Enter a valid amount greater than 0"
@@ -1107,6 +1209,7 @@ class FamilyFinanceViewModel(
                     db.accountDao().getAllSnapshot(fid).firstOrNull { !it.deleted }?.id ?: "acc_cash_$fid"
                 }
                 val id = existingId ?: "tx_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                val onlineNow = shouldSyncNow(fid)
                 val entity = TransactionEntity(
                     id = id,
                     familyId = fid,
@@ -1131,21 +1234,69 @@ class FamilyFinanceViewModel(
                     syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
                 )
                 db.transactionDao().upsert(entity)
+                // Keep Product Price History (পণ্যভিত্তিক সর্বশেষ দর) strictly synced with expense add/edit
+                val isGroceryEncoded = entity.itemsSummary.trim().startsWith("[")
+                val txPriceId = "pr_tx_${entity.id}"
+                if (type == TxType.EXPENSE && entity.title.isNotBlank() && !isGroceryEncoded) {
+                    val safeQty = priceQuantity.coerceAtLeast(0.01)
+                    val unitPrice = if (!priceProductName.isNullOrBlank() && safeQty > 0.0) {
+                        Math.round(entity.amountPoisha / safeQty)
+                    } else {
+                        entity.amountPoisha
+                    }
+                    val priceEntry = PriceHistoryEntity(
+                        id = txPriceId,
+                        familyId = fid,
+                        productName = priceProductName?.trim()?.ifBlank { entity.title.trim() } ?: entity.title.trim(),
+                        category = entity.categoryId,
+                        unit = priceUnit.ifBlank { "Other" },
+                        unitPricePoisha = unitPrice,
+                        quantity = safeQty,
+                        shopName = entity.description.trim().take(120),
+                        dateMs = entity.dateMs,
+                        updatedAtMs = entity.updatedAtMs,
+                        syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
+                    )
+                    db.groceryDao().upsertPrice(priceEntry)
+                    if (onlineNow) {
+                        runCatching {
+                            firestoreRepo.upsertPriceHistory(priceEntry, _memberUids.value).onSuccess {
+                                db.groceryDao().upsertPrice(priceEntry.copy(syncStatus = SyncStatus.SYNCED))
+                            }
+                        }.onFailure { Log.w("Sync", "Tx price history sync failed: ${it.message}") }
+                    }
+                } else if (existingId != null && type != TxType.EXPENSE) {
+                    db.groceryDao().deletePriceById(txPriceId)
+                    if (onlineNow) {
+                        runCatching { firestoreRepo.deletePriceHistory(fid, txPriceId) }
+                    }
+                }
                 if (type == TxType.EXPENSE && prefs.value.budgetAlertsEnabled) {
                     runCatching { checkBudgetAlerts(fid, categoryId) }
                         .onFailure { Log.w("BudgetAlert", "Alert check failed: ${it.message}") }
                 }
-                if (canSyncFamily(fid)) {
+                if (onlineNow) {
                     runCatching {
                         firestoreRepo.upsertTransaction(entity, _memberUids.value).onSuccess {
                             db.transactionDao().upsert(entity.copy(syncStatus = SyncStatus.SYNCED))
                         }
                     }.onFailure { Log.w("Sync", "Transaction sync failed: ${it.message}") }
+                } else if (canSyncFamily(fid)) {
+                    _syncState.value = SyncUiState.OFFLINE
                 }
+                refreshPendingSyncCount(fid)
                 _statusMessage.value = if (prefs.value.language == "bn") {
-                    if (existingId != null) "লেনদেন আপডেট হয়েছে" else "লেনদেন সংরক্ষিত হয়েছে"
+                    when {
+                        canSyncFamily(fid) && !onlineNow -> if (existingId != null) "আপডেট হয়েছে (অনলাইনে এলে ব্যাকআপ হবে)" else "সংরক্ষিত হয়েছে (অনলাইনে এলে ব্যাকআপ হবে)"
+                        existingId != null -> "লেনদেন আপডেট হয়েছে"
+                        else -> "লেনদেন সংরক্ষিত হয়েছে"
+                    }
                 } else {
-                    if (existingId != null) "Transaction updated" else "Transaction saved"
+                    when {
+                        canSyncFamily(fid) && !onlineNow -> if (existingId != null) "Updated (will sync when online)" else "Saved (will sync when online)"
+                        existingId != null -> "Transaction updated"
+                        else -> "Transaction saved"
+                    }
                 }
             } catch (e: Exception) {
                 Log.e("SaveTx", "Failed to save transaction", e)
@@ -1163,12 +1314,32 @@ class FamilyFinanceViewModel(
                     syncStatus = if (canSyncFamily(tx.familyId)) SyncStatus.PENDING_DELETE else SyncStatus.SYNCED
                 )
                 db.transactionDao().upsert(updated)
-                if (canSyncFamily(tx.familyId)) {
-                    firestoreRepo.upsertTransaction(updated, _memberUids.value).onSuccess {
-                        db.transactionDao().upsert(updated.copy(syncStatus = SyncStatus.SYNCED))
+                val onlineNow = shouldSyncNow(tx.familyId)
+                if (tx.type == TxType.EXPENSE) {
+                    val existingPrices = db.groceryDao().getAllPricesSnapshot(tx.familyId)
+                    val matchingPrices = existingPrices.filter { FinanceCalculator.priceMatchesTransaction(it, tx) }
+                    matchingPrices.forEach { price ->
+                        db.groceryDao().deletePriceById(price.id)
+                        if (onlineNow) {
+                            runCatching { firestoreRepo.deletePriceHistory(tx.familyId, price.id) }
+                        }
                     }
                 }
-                _statusMessage.value = if (prefs.value.language == "bn") "লেনদেন মুছে ফেলা হয়েছে" else "Transaction deleted"
+                if (onlineNow) {
+                    runCatching {
+                        firestoreRepo.upsertTransaction(updated, _memberUids.value).onSuccess {
+                            db.transactionDao().upsert(updated.copy(syncStatus = SyncStatus.SYNCED))
+                        }
+                    }
+                } else if (canSyncFamily(tx.familyId)) {
+                    _syncState.value = SyncUiState.OFFLINE
+                }
+                refreshPendingSyncCount(tx.familyId)
+                _statusMessage.value = if (prefs.value.language == "bn") {
+                    if (canSyncFamily(tx.familyId) && !onlineNow) "মুছে ফেলা হয়েছে (অনলাইনে এলে ব্যাকআপ হবে)" else "লেনদেন মুছে ফেলা হয়েছে"
+                } else {
+                    if (canSyncFamily(tx.familyId) && !onlineNow) "Deleted (will sync when online)" else "Transaction deleted"
+                }
             }.onFailure { e ->
                 _statusMessage.value = if (prefs.value.language == "bn") "মুছে ফেলা যায়নি: ${e.localizedMessage}" else "Delete failed: ${e.localizedMessage}"
             }
@@ -1219,13 +1390,14 @@ class FamilyFinanceViewModel(
                 syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
             )
             db.accountDao().upsert(entity)
-            if (canSyncFamily(fid)) {
+            if (shouldSyncNow(fid)) {
                 runCatching {
                     firestoreRepo.upsertAccount(entity, _memberUids.value).onSuccess {
                         db.accountDao().upsert(entity.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(fid)
             _statusMessage.value = if (prefs.value.language == "bn") "অ্যাকাউন্ট সংরক্ষিত হয়েছে" else "Account saved"
         }
     }
@@ -1238,13 +1410,14 @@ class FamilyFinanceViewModel(
                 syncStatus = if (canSyncFamily(account.familyId)) SyncStatus.PENDING_DELETE else SyncStatus.SYNCED
             )
             db.accountDao().upsert(updated)
-            if (canSyncFamily(account.familyId)) {
+            if (shouldSyncNow(account.familyId)) {
                 runCatching {
                     firestoreRepo.upsertAccount(updated, _memberUids.value).onSuccess {
                         db.accountDao().upsert(updated.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(account.familyId)
             _statusMessage.value = if (prefs.value.language == "bn") "অ্যাকাউন্ট মুছে ফেলা হয়েছে" else "Account deleted"
         }
     }
@@ -1267,13 +1440,14 @@ class FamilyFinanceViewModel(
                 syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
             )
             db.familyMemberDao().upsert(entity)
-            if (canSyncFamily(fid)) {
+            if (shouldSyncNow(fid)) {
                 runCatching {
                     firestoreRepo.upsertMember(entity, _memberUids.value).onSuccess {
                         db.familyMemberDao().upsert(entity.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(fid)
             _statusMessage.value = if (prefs.value.language == "bn") "সদস্য আপডেট হয়েছে" else "Member updated"
         }
     }
@@ -1287,13 +1461,14 @@ class FamilyFinanceViewModel(
                 syncStatus = if (canSyncFamily(member.familyId)) SyncStatus.PENDING_DELETE else SyncStatus.SYNCED
             )
             db.familyMemberDao().upsert(updated)
-            if (canSyncFamily(member.familyId)) {
+            if (shouldSyncNow(member.familyId)) {
                 runCatching {
                     firestoreRepo.upsertMember(updated, _memberUids.value).onSuccess {
                         db.familyMemberDao().upsert(updated.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(member.familyId)
             _statusMessage.value = if (prefs.value.language == "bn") "সদস্য মুছে ফেলা হয়েছে" else "Member removed"
         }
     }
@@ -1360,20 +1535,27 @@ class FamilyFinanceViewModel(
                 syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
             )
             db.groceryDao().upsertSession(session)
-            if (canSyncFamily(fid)) {
+            val onlineNow = shouldSyncNow(fid)
+            if (onlineNow) {
                 runCatching {
                     firestoreRepo.upsertGrocerySession(session, _memberUids.value).onSuccess {
                         db.groceryDao().upsertSession(session.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
+            } else if (canSyncFamily(fid)) {
+                _syncState.value = SyncUiState.OFFLINE
             }
 
-            // Record every product into Price History with its own category and date!
-            items.forEach { item ->
+            // Group expense items first so every expense-linked PriceHistoryEntity carries a deterministic txId prefix
+            val expenseItems = items.filter { alsoRecordExpense && it.recordAsExpense && it.totalPoisha > 0L }
+            val priceOnlyItems = items.filterNot { alsoRecordExpense && it.recordAsExpense && it.totalPoisha > 0L }
+
+            // Record price-only products (not recorded as an expense)
+            priceOnlyItems.forEach { item ->
                 val itemDate = if (item.dateMs > 0L) item.dateMs else dateMs
                 val itemCat = item.category.ifBlank { "grocery" }
                 val priceEntry = PriceHistoryEntity(
-                    id = "pr_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                    id = "pr_only_${UUID.randomUUID().toString().replace("-", "").take(12)}",
                     familyId = fid,
                     productName = item.name.trim(),
                     category = itemCat,
@@ -1386,7 +1568,7 @@ class FamilyFinanceViewModel(
                     syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
                 )
                 db.groceryDao().upsertPrice(priceEntry)
-                if (canSyncFamily(fid)) {
+                if (onlineNow) {
                     runCatching {
                         firestoreRepo.upsertPriceHistory(priceEntry, _memberUids.value).onSuccess {
                             db.groceryDao().upsertPrice(priceEntry.copy(syncStatus = SyncStatus.SYNCED))
@@ -1395,7 +1577,6 @@ class FamilyFinanceViewModel(
                 }
             }
 
-            val expenseItems = items.filter { alsoRecordExpense && it.recordAsExpense && it.totalPoisha > 0L }
             if (expenseItems.isNotEmpty()) {
                 val grouped = expenseItems.groupBy { item ->
                     val itemDate = if (item.dateMs > 0L) item.dateMs else dateMs
@@ -1406,6 +1587,7 @@ class FamilyFinanceViewModel(
                 val multiGroup = grouped.size > 1
                 var savedTxCount = 0
                 grouped.values.forEach { groupItems ->
+                    val txId = "tx_${UUID.randomUUID().toString().replace("-", "").take(16)}"
                     val first = groupItems.first()
                     val groupDate = if (first.dateMs > 0L) first.dateMs else dateMs
                     val groupAcc = first.accountId.ifBlank { resolvedAcc }
@@ -1437,7 +1619,7 @@ class FamilyFinanceViewModel(
                         parentAccountId = groupAcc
                     )
                     val txEntity = TransactionEntity(
-                        id = "tx_${UUID.randomUUID().toString().replace("-", "").take(16)}",
+                        id = txId,
                         familyId = fid,
                         userId = uid,
                         type = TxType.EXPENSE,
@@ -1460,12 +1642,38 @@ class FamilyFinanceViewModel(
                         syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
                     )
                     db.transactionDao().upsert(txEntity)
+                    // Link each product's PriceHistoryEntity to txId so deleting this expense removes its prices too
+                    groupItems.forEachIndexed { idx, item ->
+                        val itemDate = if (item.dateMs > 0L) item.dateMs else dateMs
+                        val itemCat = item.category.ifBlank { "grocery" }
+                        val priceEntry = PriceHistoryEntity(
+                            id = "pr_${txId}_$idx",
+                            familyId = fid,
+                            productName = item.name.trim(),
+                            category = itemCat,
+                            unit = item.unit,
+                            unitPricePoisha = item.unitPricePoisha,
+                            quantity = item.quantity,
+                            shopName = item.shopName.ifBlank { shopName },
+                            dateMs = itemDate,
+                            updatedAtMs = now,
+                            syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
+                        )
+                        db.groceryDao().upsertPrice(priceEntry)
+                        if (onlineNow) {
+                            runCatching {
+                                firestoreRepo.upsertPriceHistory(priceEntry, _memberUids.value).onSuccess {
+                                    db.groceryDao().upsertPrice(priceEntry.copy(syncStatus = SyncStatus.SYNCED))
+                                }
+                            }
+                        }
+                    }
                     savedTxCount++
                     if (prefs.value.budgetAlertsEnabled) {
                         runCatching { checkBudgetAlerts(fid, groupCat) }
                             .onFailure { Log.w("BudgetAlert", "Alert check failed: ${it.message}") }
                     }
-                    if (canSyncFamily(fid)) {
+                    if (onlineNow) {
                         runCatching {
                             firestoreRepo.upsertTransaction(txEntity, _memberUids.value).onSuccess {
                                 db.transactionDao().upsert(txEntity.copy(syncStatus = SyncStatus.SYNCED))
@@ -1473,14 +1681,18 @@ class FamilyFinanceViewModel(
                         }.onFailure { Log.w("Sync", "Grocery tx sync failed: ${it.message}") }
                     }
                 }
+                refreshPendingSyncCount(fid)
                 _statusMessage.value = if (isBn) {
-                    if (savedTxCount > 1) "বাজার তালিকা ও ${FinanceFormat.toLocalizedDigits(savedTxCount.toString(), true)}টি খরচ সংরক্ষিত হয়েছে"
-                    else "বাজার তালিকা ও খরচ সংরক্ষিত হয়েছে"
+                    val suffix = if (canSyncFamily(fid) && !onlineNow) " (অনলাইনে এলে ব্যাকআপ হবে)" else ""
+                    if (savedTxCount > 1) "বাজার তালিকা ও ${FinanceFormat.toLocalizedDigits(savedTxCount.toString(), true)}টি খরচ সংরক্ষিত হয়েছে$suffix"
+                    else "বাজার তালিকা ও খরচ সংরক্ষিত হয়েছে$suffix"
                 } else {
-                    if (savedTxCount > 1) "Grocery list and $savedTxCount expenses saved"
-                    else "Grocery list and expense saved"
+                    val suffix = if (canSyncFamily(fid) && !onlineNow) " (will sync when online)" else ""
+                    if (savedTxCount > 1) "Grocery list and $savedTxCount expenses saved$suffix"
+                    else "Grocery list and expense saved$suffix"
                 }
             } else {
+                refreshPendingSyncCount(fid)
                 _statusMessage.value = if (isBn) "বাজার তালিকা সংরক্ষিত হয়েছে" else "Grocery session saved"
             }
         }
@@ -1498,13 +1710,14 @@ class FamilyFinanceViewModel(
                 if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
             )
             db.budgetDao().upsert(entity)
-            if (canSyncFamily(fid)) {
+            if (shouldSyncNow(fid)) {
                 runCatching {
                     firestoreRepo.upsertBudget(entity, _memberUids.value).onSuccess {
                         db.budgetDao().upsert(entity.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(fid)
             _statusMessage.value = if (prefs.value.language == "bn") "বাজেট সংরক্ষিত হয়েছে" else "Budget saved"
         }
     }
@@ -1528,13 +1741,14 @@ class FamilyFinanceViewModel(
                 syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
             )
             db.savingsDao().upsertGoal(entity)
-            if (canSyncFamily(fid)) {
+            if (shouldSyncNow(fid)) {
                 runCatching {
                     firestoreRepo.upsertSavingsGoal(entity, _memberUids.value).onSuccess {
                         db.savingsDao().upsertGoal(entity.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(fid)
             _statusMessage.value = if (prefs.value.language == "bn") "সঞ্চয় লক্ষ্য সংরক্ষিত হয়েছে" else "Savings goal saved"
         }
     }
@@ -1565,13 +1779,14 @@ class FamilyFinanceViewModel(
                 accountId = resolvedAcc,
                 description = note
             )
-            if (canSyncFamily(goal.familyId)) {
+            if (shouldSyncNow(goal.familyId)) {
                 runCatching {
                     firestoreRepo.upsertSavingsGoal(updated, _memberUids.value).onSuccess {
                         db.savingsDao().upsertGoal(updated.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(goal.familyId)
         }
     }
 
@@ -1599,13 +1814,14 @@ class FamilyFinanceViewModel(
                 syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
             )
             db.debtDao().upsertDebt(debt)
-            if (canSyncFamily(fid)) {
+            if (shouldSyncNow(fid)) {
                 runCatching {
                     firestoreRepo.upsertDebt(debt, _memberUids.value).onSuccess {
                         db.debtDao().upsertDebt(debt.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(fid)
             if (recordWalletLedger) {
                 val txType = if (direction == "BORROWED" || direction == "LOAN_RECEIVED") TxType.LOAN_IN else TxType.LOAN_OUT
                 saveTransaction(
@@ -1659,13 +1875,14 @@ class FamilyFinanceViewModel(
                     description = note
                 )
             }
-            if (canSyncFamily(debt.familyId)) {
+            if (shouldSyncNow(debt.familyId)) {
                 runCatching {
                     firestoreRepo.upsertDebt(updated, _memberUids.value).onSuccess {
                         db.debtDao().upsertDebt(updated.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(debt.familyId)
         }
     }
 
@@ -1694,13 +1911,14 @@ class FamilyFinanceViewModel(
                 syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
             )
             db.billDao().upsertBill(bill)
-            if (canSyncFamily(fid)) {
+            if (shouldSyncNow(fid)) {
                 runCatching {
                     firestoreRepo.upsertBill(bill, _memberUids.value).onSuccess {
                         db.billDao().upsertBill(bill.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(fid)
             _statusMessage.value = if (prefs.value.language == "bn") "বিল রিমাইন্ডার সংরক্ষিত হয়েছে" else "Bill reminder saved"
         }
     }
@@ -1719,13 +1937,14 @@ class FamilyFinanceViewModel(
                 syncStatus = if (canSyncFamily(bill.familyId)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
             )
             db.billDao().upsertBill(updated)
-            if (canSyncFamily(bill.familyId)) {
+            if (shouldSyncNow(bill.familyId)) {
                 runCatching {
                     firestoreRepo.upsertBill(updated, _memberUids.value).onSuccess {
                         db.billDao().upsertBill(updated.copy(syncStatus = SyncStatus.SYNCED))
                     }
                 }
             }
+            refreshPendingSyncCount(bill.familyId)
             if (recordExpense) {
                 saveTransaction(
                     type = TxType.EXPENSE,
@@ -1810,6 +2029,20 @@ class FamilyFinanceViewModel(
     fun disablePin() = viewModelScope.launch {
         prefsStore.disablePin()
         _statusMessage.value = if (prefs.value.language == "bn") "পিন লক বন্ধ করা হয়েছে" else "PIN lock disabled"
+    }
+
+    fun setBiometricEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsStore.setBiometricEnabled(enabled)
+        if (enabled) _pinUnlocked.value = true
+        _statusMessage.value = if (prefs.value.language == "bn") {
+            if (enabled) "ফিঙ্গারপ্রিন্ট আনলক চালু হয়েছে" else "ফিঙ্গারপ্রিন্ট আনলক বন্ধ করা হয়েছে"
+        } else {
+            if (enabled) "Fingerprint unlock enabled" else "Fingerprint unlock disabled"
+        }
+    }
+
+    fun unlockWithBiometric() {
+        _pinUnlocked.value = true
     }
     fun setNotificationSettings(daily: Boolean, budget: Boolean, bill: Boolean) = viewModelScope.launch {
         prefsStore.setNotifications(daily, budget, bill)
@@ -1905,12 +2138,47 @@ class FamilyFinanceViewModel(
         if (question.isBlank()) return
         viewModelScope.launch {
             val current = _aiState.value
+            val p = prefs.value
+            val isBn = p.language == "bn"
             _aiState.value = current.copy(
                 messages = current.messages + AiChatTurn(true, question),
                 isLoading = true,
                 streamingText = "",
                 error = null
             )
+
+            fun answerOfflineNow() {
+                val offlineReply = LocalOfflineAiEngine.answerOffline(
+                    question = question,
+                    isBn = isBn,
+                    useBnNum = p.bengaliNumerals,
+                    currency = p.currency,
+                    transactions = transactions.value,
+                    priceHistory = priceHistory.value,
+                    accountBalances = accountBalances.value,
+                    budgets = budgets.value,
+                    savingsGoals = savingsGoals.value,
+                    debts = debts.value,
+                    bills = bills.value
+                )
+                val latest = _aiState.value
+                _aiState.value = latest.copy(
+                    messages = latest.messages + AiChatTurn(
+                        isUser = false,
+                        text = offlineReply,
+                        isOffline = true
+                    ),
+                    streamingText = "",
+                    isLoading = false,
+                    error = null
+                )
+            }
+
+            if (!networkMonitor.checkOnlineNow()) {
+                answerOfflineNow()
+                return@launch
+            }
+
             val context = buildFinancialContextForAi()
             val res = aiRepo.askFinancialQuestionStream(question, context) { partial ->
                 _aiState.value = _aiState.value.copy(streamingText = partial, isLoading = false)
@@ -1918,17 +2186,26 @@ class FamilyFinanceViewModel(
             res.onSuccess { reply ->
                 val latest = _aiState.value
                 _aiState.value = latest.copy(
-                    messages = latest.messages + AiChatTurn(false, reply),
+                    messages = latest.messages + AiChatTurn(
+                        isUser = false,
+                        text = reply.text,
+                        sources = reply.sources,
+                        isOffline = false
+                    ),
                     streamingText = "",
                     isLoading = false,
                     error = null
                 )
             }.onFailure { err ->
-                _aiState.value = _aiState.value.copy(
-                    isLoading = false,
-                    streamingText = "",
-                    error = err.localizedMessage ?: "AI request failed. Please try again."
-                )
+                if (err is NetworkUnavailableException || !networkMonitor.checkOnlineNow()) {
+                    answerOfflineNow()
+                } else {
+                    _aiState.value = _aiState.value.copy(
+                        isLoading = false,
+                        streamingText = "",
+                        error = err.localizedMessage ?: "AI request failed. Please try again."
+                    )
+                }
             }
         }
     }
@@ -1936,12 +2213,29 @@ class FamilyFinanceViewModel(
     fun parseVoiceOrTextTransaction(input: String) {
         if (input.isBlank()) return
         viewModelScope.launch {
+            if (!networkMonitor.checkOnlineNow()) {
+                _aiState.value = _aiState.value.copy(
+                    isExtracting = false,
+                    error = if (prefs.value.language == "bn") {
+                        "ইন্টারনেট কানেকশন নেই। ভয়েস/টেক্সট AI বিশ্লেষণের জন্য ইন্টারনেট চালু করুন।"
+                    } else {
+                        "No internet connection. Connect to the internet for AI parsing."
+                    }
+                )
+                return@launch
+            }
             _aiState.value = _aiState.value.copy(isExtracting = true, error = null)
             val res = aiRepo.extractTransactionDraft(input)
             res.onSuccess { draft ->
                 _aiState.value = _aiState.value.copy(isExtracting = false, pendingDraft = draft)
             }.onFailure { err ->
-                _aiState.value = _aiState.value.copy(isExtracting = false, error = err.localizedMessage ?: "Could not parse transaction")
+                val msg = if (err is NetworkUnavailableException) {
+                    if (prefs.value.language == "bn") "ইন্টারনেট কানেকশন নেই। পরে আবার চেষ্টা করুন।"
+                    else "No internet connection. Please try again."
+                } else {
+                    err.localizedMessage ?: "Could not parse transaction"
+                }
+                _aiState.value = _aiState.value.copy(isExtracting = false, error = msg)
             }
         }
     }
@@ -1960,37 +2254,11 @@ class FamilyFinanceViewModel(
                 categoryId = draft.categoryId,
                 accountId = accountId,
                 description = draft.note,
-                itemsSummary = if (draft.productName.isNotBlank()) "${draft.productName} (${draft.quantity} ${draft.unit})" else ""
+                itemsSummary = if (draft.productName.isNotBlank()) "${draft.productName} (${draft.quantity} ${draft.unit})" else "",
+                priceProductName = draft.productName.takeIf { it.isNotBlank() },
+                priceUnit = draft.unit,
+                priceQuantity = draft.quantity
             )
-            if (draft.productName.isNotBlank() && draft.quantity > 0.0 && draft.type == TxType.EXPENSE) {
-                val unitPrice = Math.round(poisha / draft.quantity)
-                viewModelScope.launch {
-                    val fid = ensureActiveFamilyId()
-                    if (fid.isBlank()) return@launch
-                    val priceEntry = PriceHistoryEntity(
-                        id = "pr_${UUID.randomUUID().toString().replace("-", "").take(12)}",
-                        familyId = fid,
-                        productName = draft.productName,
-                        category = draft.categoryId,
-                        unit = draft.unit,
-                        unitPricePoisha = unitPrice,
-                        quantity = draft.quantity,
-                        shopName = "AI Entry",
-                        dateMs = System.currentTimeMillis(),
-                        updatedAtMs = System.currentTimeMillis(),
-                        syncStatus = if (canSyncFamily(fid)) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
-                    )
-                    db.groceryDao().upsertPrice(priceEntry)
-                    if (canSyncFamily(fid)) {
-                        runCatching {
-                            firestoreRepo.upsertPriceHistory(priceEntry, _memberUids.value).onSuccess {
-                                db.groceryDao().upsertPrice(priceEntry.copy(syncStatus = SyncStatus.SYNCED))
-                            }
-                        }
-                    }
-                    refreshPendingSyncCount(fid)
-                }
-            }
         }
         clearAiDraft()
     }
@@ -2366,6 +2634,7 @@ class FamilyFinanceViewModel(
 
     override fun onCleared() {
         txListenerJob?.cancel()
+        networkMonitor.dispose()
         super.onCleared()
     }
 }

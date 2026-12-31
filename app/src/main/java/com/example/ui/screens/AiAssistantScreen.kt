@@ -26,7 +26,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -52,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
@@ -76,6 +80,7 @@ fun AiAssistantScreen(
     prefs: UserPrefs,
     aiState: AiUiState,
     accounts: List<AccountEntity>,
+    isOnline: Boolean = true,
     onAskQuestion: (String) -> Unit,
     onParseTransaction: (String) -> Unit,
     onConfirmDraft: (ParsedTransactionDraft, String) -> Unit,
@@ -102,16 +107,19 @@ fun AiAssistantScreen(
     val previewPainter = if (LocalInspectionMode.current) painterResource(R.drawable.img_ai_assistant_1798393756297) else null
 
     val quickPrompts = if (isBn) listOf(
+        "বর্তমানে আলু কত টাকা কেজি?",
         "এই মাসে মোট কত টাকা খরচ হয়েছে?",
         "কোন খাতে সবচেয়ে বেশি টাকা খরচ হয়েছে?",
         "গত মাসের তুলনায় খরচ কত বেড়েছে বা কমেছে?",
         "আমার পরিবারের জন্য বাজেট পরামর্শ দাও"
     ) else listOf(
+        "Current potato price per kg?",
         "How much did we spend this month?",
         "Which category has the highest spending?",
         "Compare this month vs last month expenses",
         "Give me budget & savings suggestions"
     )
+    val uriHandler = LocalUriHandler.current
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = tabIndex) {
@@ -135,9 +143,53 @@ fun AiAssistantScreen(
                         modifier = Modifier.size(46.dp).clip(CircleShape)
                     )
                     Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(if (isBn) "AI আর্থিক সহায়ক" else "AI Financial Assistant", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(if (isBn) "আপনার অনুমোদিত হিসাব অনুযায়ী উত্তর দেয়" else "Grounded in your family's live ledger", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                if (isBn) "AI আর্থিক সহায়ক" else "AI Financial Assistant",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (isOnline) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.testTag("ai_mode_badge")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isOnline) Icons.Outlined.CloudDone else Icons.Outlined.CloudOff,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(13.dp),
+                                        tint = if (isOnline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = if (isOnline) {
+                                            if (isBn) "অনলাইন" else "Online"
+                                        } else {
+                                            if (isBn) "অফলাইন" else "Offline"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isOnline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = if (isOnline) {
+                                if (isBn) "অ্যাপের হিসাব + ইন্টারনেট বাজারদর থেকে উত্তর দেয়" else "Grounded in app ledger + live web search"
+                            } else {
+                                if (isBn) "শুধু অ্যাপে থাকা ডেটা থেকে উত্তর দেয়" else "Answering from saved app data only"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
 
@@ -172,11 +224,51 @@ fun AiAssistantScreen(
                                 tonalElevation = 1.dp,
                                 modifier = Modifier.fillMaxWidth(0.88f)
                             ) {
-                                Text(
-                                    text = if (msg.isUser) AnnotatedString(msg.text) else formatAiText(msg.text),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.padding(12.dp)
-                                )
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = if (msg.isUser) AnnotatedString(msg.text) else formatAiText(msg.text),
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    if (!msg.isUser && msg.isOffline) {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = if (isBn) "অফলাইন • অ্যাপের ডেটা থেকে উত্তর" else "Offline • Answered from app data",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (!msg.isUser && msg.sources.isNotEmpty()) {
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = if (isBn) "অনলাইন সূত্র:" else "Sources:",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Spacer(Modifier.height(4.dp))
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            items(msg.sources) { src ->
+                                                SuggestionChip(
+                                                    onClick = { runCatching { uriHandler.openUri(src.url) } },
+                                                    icon = {
+                                                        Icon(
+                                                            Icons.Outlined.Public,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                    },
+                                                    label = {
+                                                        Text(
+                                                            src.title.take(28),
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

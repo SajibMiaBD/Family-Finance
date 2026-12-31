@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Lock
@@ -36,6 +37,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -57,6 +59,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
+import com.example.core.BiometricHelper
+import com.example.core.BiometricStatus
 import com.example.core.ExportHelper
 import com.example.core.FinanceFormat
 import com.example.data.local.AccountEntity
@@ -107,6 +111,7 @@ fun SettingsScreen(
     onSetPin: (String, String) -> Unit,
     onUpdateRecoveryEmail: (String) -> Unit = {},
     onDisablePin: () -> Unit,
+    onBiometricChange: (Boolean) -> Unit = {},
     onNotificationChange: (Boolean, Boolean, Boolean) -> Unit,
     onSyncNow: () -> Unit,
     onOpenFamily: () -> Unit,
@@ -367,6 +372,88 @@ fun SettingsScreen(
                             }
                         )
                     }
+                }
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                Spacer(Modifier.height(10.dp))
+                val bioStatus = remember { BiometricHelper.checkStatus(context) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Outlined.Fingerprint,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                if (isBn) "ফিঙ্গারপ্রিন্ট আনলক" else "Fingerprint Unlock",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = when (bioStatus) {
+                                    BiometricStatus.AVAILABLE -> if (prefs.biometricEnabled) {
+                                        if (isBn) "চালু আছে (পিনের সাথেই কাজ করবে)" else "Enabled (works alongside PIN)"
+                                    } else {
+                                        if (isBn) "ফোনের ফিঙ্গারপ্রিন্ট দিয়ে অ্যাপ আনলক করুন" else "Unlock app using your fingerprint"
+                                    }
+                                    BiometricStatus.NONE_ENROLLED -> if (isBn) "ফোনের সেটিংসে আগে ফিঙ্গারপ্রিন্ট যুক্ত করুন" else "Enroll a fingerprint in phone settings first"
+                                    BiometricStatus.NO_HARDWARE,
+                                    BiometricStatus.UNAVAILABLE -> if (isBn) "এই ফোনে ফিঙ্গারপ্রিন্ট সেন্সর নেই" else "No fingerprint sensor available"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = prefs.biometricEnabled,
+                        onCheckedChange = { enable ->
+                            if (!enable) {
+                                onBiometricChange(false)
+                            } else {
+                                val currentStatus = BiometricHelper.checkStatus(context)
+                                val activity = BiometricHelper.findFragmentActivity(context)
+                                when {
+                                    currentStatus == BiometricStatus.NONE_ENROLLED -> onStatusMessage(
+                                        if (isBn) "ফোনের সেটিংস থেকে আগে ফিঙ্গারপ্রিন্ট যুক্ত করুন।"
+                                        else "Please enroll a fingerprint in your phone settings first."
+                                    )
+                                    currentStatus != BiometricStatus.AVAILABLE -> onStatusMessage(
+                                        if (isBn) "এই ডিভাইসে ফিঙ্গারপ্রিন্ট আনলক সমর্থিত নয়।"
+                                        else "Fingerprint unlock is not available on this device."
+                                    )
+                                    activity == null -> onStatusMessage(
+                                        if (isBn) "ফিঙ্গারপ্রিন্ট চালু করা যায়নি।"
+                                        else "Could not start fingerprint setup."
+                                    )
+                                    else -> BiometricHelper.showPrompt(
+                                        activity = activity,
+                                        title = if (isBn) "ফিঙ্গারপ্রিন্ট সেটআপ করুন" else "Set Up Fingerprint",
+                                        subtitle = if (isBn) "ফিঙ্গারপ্রিন্ট আনলক চালু করতে আঙুল স্পর্শ করুন" else "Touch sensor to enable fingerprint unlock",
+                                        negativeButtonText = if (isBn) "বাতিল" else "Cancel",
+                                        onSuccess = { onBiometricChange(true) },
+                                        onError = { err ->
+                                            onStatusMessage(
+                                                if (isBn) "ফিঙ্গারপ্রিন্ট যাচাই ব্যর্থ: $err"
+                                                else "Fingerprint verification failed: $err"
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        },
+                        modifier = Modifier.testTag("settings_biometric_switch")
+                    )
                 }
             }
         }

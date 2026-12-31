@@ -17,6 +17,9 @@ interface TransactionDao {
     @Query("SELECT * FROM transactions WHERE familyId = :familyId")
     suspend fun getAllSnapshot(familyId: String): List<TransactionEntity>
 
+    @Query("SELECT * FROM transactions WHERE familyId = :familyId ORDER BY dateMs DESC, updatedAtMs DESC")
+    fun observeAllIncludingDeleted(familyId: String): Flow<List<TransactionEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: TransactionEntity)
 
@@ -121,6 +124,9 @@ interface GroceryDao {
 
     @Query("DELETE FROM price_history WHERE familyId = :familyId")
     suspend fun clearPrices(familyId: String)
+
+    @Query("DELETE FROM price_history WHERE id = :id")
+    suspend fun deletePriceById(id: String)
 }
 
 @Dao

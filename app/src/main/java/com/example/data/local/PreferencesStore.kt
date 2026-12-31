@@ -27,6 +27,7 @@ data class UserPrefs(
     val activeFamilyInviteCode: String = "",
     val pinHash: String = "",
     val pinEnabled: Boolean = false,
+    val biometricEnabled: Boolean = false,
     val pinRecoveryEmail: String = "",
     val dailyReminderEnabled: Boolean = true,
     val budgetAlertsEnabled: Boolean = true,
@@ -53,6 +54,7 @@ class PreferencesStore(private val context: Context) {
         val ACTIVE_FAMILY_INVITE = stringPreferencesKey("active_family_invite")
         val PIN_HASH = stringPreferencesKey("pin_hash")
         val PIN_ENABLED = booleanPreferencesKey("pin_enabled")
+        val BIOMETRIC_ENABLED = booleanPreferencesKey("biometric_enabled")
         val PIN_RECOVERY_EMAIL = stringPreferencesKey("pin_recovery_email")
         val DAILY_REMINDER = booleanPreferencesKey("daily_reminder")
         val BUDGET_ALERTS = booleanPreferencesKey("budget_alerts")
@@ -79,6 +81,7 @@ class PreferencesStore(private val context: Context) {
             activeFamilyInviteCode = p[Keys.ACTIVE_FAMILY_INVITE] ?: "",
             pinHash = p[Keys.PIN_HASH] ?: "",
             pinEnabled = p[Keys.PIN_ENABLED] ?: false,
+            biometricEnabled = p[Keys.BIOMETRIC_ENABLED] ?: false,
             pinRecoveryEmail = p[Keys.PIN_RECOVERY_EMAIL] ?: "",
             dailyReminderEnabled = p[Keys.DAILY_REMINDER] ?: true,
             budgetAlertsEnabled = p[Keys.BUDGET_ALERTS] ?: true,
@@ -149,6 +152,10 @@ class PreferencesStore(private val context: Context) {
             it[Keys.PIN_ENABLED] = false
             it[Keys.PIN_RECOVERY_EMAIL] = ""
         }
+    }
+
+    suspend fun setBiometricEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.BIOMETRIC_ENABLED] = enabled }
     }
 
     suspend fun setNotifications(daily: Boolean, budget: Boolean, bill: Boolean) {

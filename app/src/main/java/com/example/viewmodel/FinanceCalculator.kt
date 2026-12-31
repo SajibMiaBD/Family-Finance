@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import com.example.core.FinanceFormat
+import com.example.core.GroceryItemsCodec
 import com.example.data.local.AccountEntity
 import com.example.data.local.BudgetEntity
 import com.example.data.local.DebtEntity
@@ -190,6 +191,95 @@ object FinanceCalculator {
             points.add(MonthlyPoint(mKey, inc, exp, cumBalance))
         }
         return points
+    }
+
+    fun extractExpenseProductNames(tx: TransactionEntity): Set<String> {
+        val names = mutableSetOf<String>()
+        val cleanTitle = tx.title.trim().lowercase()
+        if (cleanTitle.isNotEmpty()) names.add(cleanTitle)
+        if (tx.itemsSummary.isNotBlank()) {
+            val parsed = GroceryItemsCodec.parse(tx.itemsSummary)
+            parsed.forEach { item ->
+                val clean = item.name.trim().lowercase()
+                if (clean.isNotEmpty()) names.add(clean)
+            }
+        }
+        return names
+    }
+
+    fun priceMatchesTransaction(entry: PriceHistoryEntity, tx: TransactionEntity): Boolean {
+        if (entry.id == "pr_tx_${tx.id}" || entry.id.startsWith("pr_${tx.id}_")) return true
+        val entryName = entry.productName.trim().lowercase()
+        if (entryName.isEmpty()) return false
+        val sameDay = FinanceFormat.dayKey(entry.dateMs) == FinanceFormat.dayKey(tx.dateMs)
+        if (!sameDay) return false
+        val txNames = extractExpenseProductNames(tx)
+        return entryName in txNames
+    }
+
+    /**
+     * Excludes PriceHistory entries that belong to soft-deleted expense transactions
+     * (both new deterministic IDs and legacy rows matched by product name + day),
+     * while keeping entries linked to active expenses or price-only grocery entries.
+     */
+    fun filterActivePriceHistory(
+        history: List<PriceHistoryEntity>,
+        allTransactions: List<TransactionEntity>
+    ): List<PriceHistoryEntity> {
+        val activeExpenses = allTransactions.filter { !it.deleted && it.type == TxType.EXPENSE }
+        val deletedExpenses = allTransactions.filter { it.deleted && it.type == TxType.EXPENSE }
+        if (deletedExpenses.isEmpty()) return history
+
+        val deletedTxIds = deletedExpenses.map { it.id }.toSet()
+        val activeDayProducts = buildSet {
+            activeExpenses.forEach { tx ->
+                val day = FinanceFormat.dayKey(tx.dateMs)
+                extractExpenseProductNames(tx).forEach { name -> add(day to name) }
+            }
+        }
+        val deletedDayProducts = buildSet {
+            deletedExpenses.forEach { tx ->
+                val day = FinanceFormat.dayKey(tx.dateMs)
+                extractExpenseProductNames(tx).forEach { name -> add(day to name) }
+            }
+        }
+        val activeProductNames = buildSet {
+            activeExpenses.forEach { tx ->
+                extractExpenseProductNames(tx).forEach { add(it) }
+            }
+        }
+        val deletedProductPrices = buildSet {
+            deletedExpenses.forEach { tx ->
+                extractExpenseProductNames(tx).forEach { add(it to tx.amountPoisha) }
+            }
+        }
+
+        return history.filter { entry ->
+            // 1. Explicitly tied to a deleted transaction ID
+            if (entry.id.startsWith("pr_tx_")) {
+                val txId = entry.id.removePrefix("pr_tx_")
+                if (txId in deletedTxIds) return@filter false
+            }
+            if (entry.id.startsWith("pr_tx")) {
+                val matchedDeletedId = deletedTxIds.firstOrNull { entry.id.startsWith("pr_${it}_") }
+                if (matchedDeletedId != null) return@filter false
+            }
+
+            // 2. Legacy row matching a deleted expense on the same day (unless an active expense also matches)
+            val entryName = entry.productName.trim().lowercase()
+            val entryDay = FinanceFormat.dayKey(entry.dateMs)
+            val key = entryDay to entryName
+            if (key in deletedDayProducts && key !in activeDayProducts) {
+                return@filter false
+            }
+
+            // 3. Fallback for legacy deleted expense entries whose date shifted slightly
+            if (entryName !in activeProductNames && (entryName to entry.unitPricePoisha) in deletedProductPrices) {
+                return@filter false
+            }
+
+            true
+        }
     }
 
     fun compareProductPrices(history: List<PriceHistoryEntity>): List<ProductPriceComparison> =

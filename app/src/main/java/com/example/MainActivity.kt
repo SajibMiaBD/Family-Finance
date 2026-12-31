@@ -1,10 +1,10 @@
 package com.example
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -85,7 +85,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Mandatory App Check init with launch intent BEFORE setContent, ViewModels, or any Firebase call
@@ -223,6 +223,7 @@ private fun AuthenticatedAppShell(
     val bills by vm.bills.collectAsStateWithLifecycle()
     val notifications by vm.notifications.collectAsStateWithLifecycle()
     val aiState by vm.aiState.collectAsStateWithLifecycle()
+    val isOnline by vm.isOnline.collectAsStateWithLifecycle()
     val dataChoicePrompt by vm.dataChoicePrompt.collectAsStateWithLifecycle()
 
     val isBn = prefs.language == "bn"
@@ -255,12 +256,15 @@ private fun AuthenticatedAppShell(
         return
     }
 
-    if (prefs.pinEnabled && !pinUnlocked) {
+    if ((prefs.pinEnabled || prefs.biometricEnabled) && !pinUnlocked) {
         PinLockScreen(
             isBn = isBn,
+            pinEnabled = prefs.pinEnabled,
+            biometricEnabled = prefs.biometricEnabled,
             recoveryEmail = prefs.pinRecoveryEmail,
             signedInEmail = userEmail,
             onVerify = { vm.verifyPin(it) },
+            onBiometricUnlock = vm::unlockWithBiometric,
             onResetPinWithVerifiedEmail = { newPin -> vm.resetPinKeepingData(newPin) }
         )
         return
@@ -424,6 +428,7 @@ private fun AuthenticatedAppShell(
                     prefs = prefs,
                     aiState = aiState,
                     accounts = accounts,
+                    isOnline = isOnline,
                     onAskQuestion = vm::askAi,
                     onParseTransaction = vm::parseVoiceOrTextTransaction,
                     onConfirmDraft = vm::confirmAiDraft,
@@ -499,6 +504,7 @@ private fun AuthenticatedAppShell(
                         onSetPin = vm::setPin,
                         onUpdateRecoveryEmail = vm::setPinRecoveryEmail,
                         onDisablePin = vm::disablePin,
+                        onBiometricChange = vm::setBiometricEnabled,
                         onNotificationChange = vm::setNotificationSettings,
                         onSyncNow = vm::syncNow,
                         onOpenFamily = { subRoute = "family" },

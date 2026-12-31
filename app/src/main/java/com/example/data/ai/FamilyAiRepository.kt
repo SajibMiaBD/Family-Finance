@@ -9,6 +9,7 @@ import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -18,12 +19,19 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.TimeZone
 
 private const val TAG = "FamilyAiRepository"
-private const val PRIMARY_TIMEOUT_MS = 12_000L
-private const val FALLBACK_TIMEOUT_MS = 25_000L
+private const val PRIMARY_TIMEOUT_MS = 18_000L
+private const val FALLBACK_TIMEOUT_MS = 28_000L
 
 private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -31,6 +39,8 @@ private val TRANSIENT_PHRASES = listOf(
     "unavailable", "overloaded", "high demand", "resource exhausted",
     "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
 )
+
+class NetworkUnavailableException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 data class ParsedTransactionDraft(
     val type: String, // INCOME, EXPENSE
@@ -43,40 +53,65 @@ data class ParsedTransactionDraft(
     val note: String = ""
 )
 
-data class AiChatTurn(val isUser: Boolean, val text: String)
+data class AiWebSource(
+    val title: String,
+    val url: String
+)
+
+data class AiReplyResult(
+    val text: String,
+    val sources: List<AiWebSource> = emptyList(),
+    val usedWebSearch: Boolean = false
+)
+
+data class AiChatTurn(
+    val isUser: Boolean,
+    val text: String,
+    val sources: List<AiWebSource> = emptyList(),
+    val isOffline: Boolean = false
+)
 
 class FamilyAiRepository {
     private val systemPrompt = content {
         text(
             """
-            You are Family Finance Assistant (পারিবারিক অর্থ সহায়ক), a fast, accurate Bangladeshi household finance advisor.
-            Answer strictly using the authorized family financial context supplied in the prompt.
-            Never invent transactions, amounts, or claim you modified database records directly.
+            You are Family Finance Assistant (পারিবারিক অর্থ সহায়ক), a fast, accurate Bangladeshi household finance advisor with Google Search enabled when online.
+            Data rules:
+            1. For personal ledger questions (income, expense, balance, budget, debts, bills, savings, what the user spent/bought), answer strictly using the Ledger Snapshot provided in the prompt. Never invent personal transactions or claim you modified database records directly.
+            2. For product/market/general questions (e.g., current market selling price of potato/rice/oil/fish today, or anything not in the Ledger Snapshot), use Google Search to answer with up-to-date online information for today's date in Bangladesh (in Bangladeshi Taka ৳). If the product ALSO appears in the Ledger Snapshot, briefly compare/mention both: first what the app recorded, then today's online market price. Clearly label what comes from the app vs online market info.
             Greeting rule: NEVER say "নমস্কার" or "আসসালামু আলাইকুম". Start briefly using the exact Time-Based Greeting supplied in the prompt (e.g., শুভ সকাল / শুভ দুপুর / শুভ বিকেল / শুভ সন্ধ্যা / শুভ রাত্রি in Bengali, or Good morning/afternoon/evening in English).
             Formatting & speed rule: Keep answers concise, direct, and easy to scan in Bengali by default (unless the user writes in English). Use plain text with "•" bullets and Bangladeshi Taka (৳). Do NOT use markdown asterisks (**), hashtags (#), or unnecessary preamble.
             """.trimIndent()
         )
     }
 
-    private fun createChatModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+    private fun createChatModel(modelName: String, level: ThinkingLevel, withSearch: Boolean): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
             systemInstruction = systemPrompt,
+            tools = if (withSearch) listOf(Tool.googleSearch()) else null,
             generationConfig = generationConfig {
-                maxOutputTokens = 768
+                maxOutputTokens = 900
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
             }
         )
 
-    private val primaryChatModel by lazy {
-        // Ultra-fast interactive model for quick streaming Q&A
-        createChatModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
+    private val primarySearchChatModel by lazy {
+        createChatModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, withSearch = true)
     }
 
-    private val fallbackChatModel by lazy {
-        createChatModel("gemini-4-hydrogen", ThinkingLevel.LOW)
+    private val fallbackSearchChatModel by lazy {
+        createChatModel("gemini-4-hydrogen", ThinkingLevel.LOW, withSearch = true)
+    }
+
+    private val primaryPlainChatModel by lazy {
+        createChatModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, withSearch = false)
+    }
+
+    private val fallbackPlainChatModel by lazy {
+        createChatModel("gemini-4-hydrogen", ThinkingLevel.LOW, withSearch = false)
     }
 
     private val txDraftSchema = Schema.obj(
@@ -132,6 +167,30 @@ class FamilyAiRepository {
         return false
     }
 
+    private fun isSearchToolUnsupported(e: Exception): Boolean {
+        val msg = e.message.orEmpty().lowercase()
+        val has400 = "400" in msg || "invalid" in msg || "not supported" in msg || "unsupported" in msg
+        val mentionsTool = "search" in msg || "grounding" in msg || "tool" in msg
+        return has400 && mentionsTool
+    }
+
+    private fun isNetworkException(e: Throwable): Boolean {
+        val chain = generateSequence(e) { it.cause }
+        return chain.any { err ->
+            err is UnknownHostException ||
+                err is ConnectException ||
+                err is SocketTimeoutException ||
+                err.message.orEmpty().lowercase().let { m ->
+                    "unable to resolve host" in m ||
+                        "network is unreachable" in m ||
+                        "failed to connect" in m ||
+                        "no address associated" in m ||
+                        "connection reset" in m ||
+                        "offline" in m
+                }
+        }
+    }
+
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
@@ -141,12 +200,12 @@ class FamilyAiRepository {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out; failing over to flash-lite", e)
+            Log.w(TAG, "Primary model timed out; failing over", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model transient failure; failing over to flash-lite", e)
+            Log.w(TAG, "Primary model transient failure; failing over", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
@@ -155,32 +214,79 @@ class FamilyAiRepository {
         question: String,
         financialContext: String,
         onChunk: (String) -> Unit
-    ): Result<String> {
+    ): Result<AiReplyResult> {
         val bnGreeting = bangladeshGreeting(isBn = true)
         val enGreeting = bangladeshGreeting(isBn = false)
+        val todayStr = bangladeshDateString()
+        val isMarketQuery = LocalOfflineAiEngine.isLiveMarketOrWebQuestion(question)
+        val modeHint = if (isMarketQuery) {
+            "LIVE MARKET/PRODUCT QUERY DETECTED: Search Google for today's ($todayStr) current market price/info in Bangladesh (BDT/৳). Mention the user's app record first if present, then the live online price/info."
+        } else {
+            "Answer from Ledger Snapshot first; if the user asks about a product/topic not found in the Ledger Snapshot, search Google for up-to-date info."
+        }
         val prompt = """
+            Today's Date (Asia/Dhaka): $todayStr
             Time-Based Greeting (use matching language): BN="$bnGreeting" | EN="$enGreeting"
+            Instruction: $modeHint
             Ledger Snapshot:
             $financialContext
 
             Question: $question
         """.trimIndent()
-        return try {
-            val fullText = runWithFallback(primaryChatModel, fallbackChatModel) { model ->
-                val sb = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        sb.append(delta)
-                        onChunk(sb.toString())
+
+        suspend fun streamFromModel(model: GenerativeModel): AiReplyResult {
+            val sb = StringBuilder()
+            val sources = linkedMapOf<String, AiWebSource>()
+            var usedSearch = false
+            model.generateContentStream(prompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    sb.append(delta)
+                    onChunk(sb.toString())
+                }
+                val meta = chunk.candidates.firstOrNull()?.groundingMetadata
+                if (meta != null) {
+                    if (meta.webSearchQueries.isNotEmpty() || meta.groundingChunks.isNotEmpty()) {
+                        usedSearch = true
+                    }
+                    meta.groundingChunks.forEach { gChunk ->
+                        val web = gChunk.web
+                        val url = web?.uri?.trim().orEmpty()
+                        val title = web?.title?.trim().orEmpty().ifBlank { url }
+                        if (url.isNotEmpty() && !sources.containsKey(url) && sources.size < 4) {
+                            sources[url] = AiWebSource(title = title, url = url)
+                        }
                     }
                 }
-                sb.toString()
             }
-            if (fullText.isBlank()) {
+            return AiReplyResult(
+                text = sb.toString(),
+                sources = sources.values.toList(),
+                usedWebSearch = usedSearch
+            )
+        }
+
+        return try {
+            val result = try {
+                runWithFallback(primarySearchChatModel, fallbackSearchChatModel) { model ->
+                    streamFromModel(model)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isSearchToolUnsupported(e)) {
+                    Log.w(TAG, "Google Search tool unsupported on backend/model; retrying plain chat", e)
+                    runWithFallback(primaryPlainChatModel, fallbackPlainChatModel) { model ->
+                        streamFromModel(model)
+                    }
+                } else {
+                    throw e
+                }
+            }
+            if (result.text.isBlank()) {
                 Result.failure(IllegalStateException("AI returned an empty response."))
             } else {
-                Result.success(fullText)
+                Result.success(result)
             }
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "AI chat timed out", e)
@@ -188,8 +294,13 @@ class FamilyAiRepository {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "AI chat failed", e)
-            Result.failure(e)
+            if (isNetworkException(e)) {
+                Log.w(TAG, "AI chat failed due to network error", e)
+                Result.failure(NetworkUnavailableException("No internet connection", e))
+            } else {
+                Log.e(TAG, "AI chat failed", e)
+                Result.failure(e)
+            }
         }
     }
 
@@ -228,12 +339,22 @@ class FamilyAiRepository {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "AI extraction failed", e)
-            Result.failure(e)
+            if (isNetworkException(e)) {
+                Result.failure(NetworkUnavailableException("No internet connection", e))
+            } else {
+                Log.e(TAG, "AI extraction failed", e)
+                Result.failure(e)
+            }
         }
     }
 
     companion object {
+        fun bangladeshDateString(nowMs: Long = System.currentTimeMillis()): String {
+            val fmt = SimpleDateFormat("dd MMMM yyyy", Locale.US)
+            fmt.timeZone = TimeZone.getTimeZone("Asia/Dhaka")
+            return fmt.format(Date(nowMs))
+        }
+
         fun bangladeshGreeting(isBn: Boolean, nowMs: Long = System.currentTimeMillis()): String {
             val cal = Calendar.getInstance(TimeZone.getTimeZone("Asia/Dhaka")).apply {
                 timeInMillis = nowMs

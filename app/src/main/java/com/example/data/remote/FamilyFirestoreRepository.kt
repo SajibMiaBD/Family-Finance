@@ -506,6 +506,22 @@ class FamilyFirestoreRepository(private val db: FirebaseFirestore) {
         }
     }
 
+    suspend fun deletePriceHistory(familyId: String, entryId: String): Result<Unit> {
+        val path = "families/$familyId/priceHistory/$entryId"
+        return try {
+            requireUserId()
+            db.collection("families").document(familyId).collection("priceHistory").document(entryId)
+                .delete()
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun upsertBudget(b: BudgetEntity, memberUids: List<String>): Result<Unit> {
         val path = "families/${b.familyId}/budgets/${b.id}"
         return try {

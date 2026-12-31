@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.FiberNew
+import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
@@ -56,6 +57,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import com.example.core.BiometricHelper
+import com.example.core.BiometricStatus
 import com.example.core.FinanceFormat
 import com.example.data.local.PreferencesStore
 import kotlinx.coroutines.delay
@@ -162,9 +165,12 @@ private enum class PinLockStep {
 @Composable
 fun PinLockScreen(
     isBn: Boolean,
+    pinEnabled: Boolean = true,
+    biometricEnabled: Boolean = false,
     recoveryEmail: String = "",
     signedInEmail: String = "",
     onVerify: (String) -> Boolean,
+    onBiometricUnlock: () -> Unit = {},
     onResetPinWithVerifiedEmail: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -180,6 +186,7 @@ fun PinLockScreen(
     var wrong by remember { mutableStateOf(false) }
     var failedAttempts by remember { mutableIntStateOf(0) }
     var cooldownSeconds by remember { mutableIntStateOf(0) }
+    var biometricError by remember { mutableStateOf<String?>(null) }
 
     var verifying by remember { mutableStateOf(false) }
     var recoveryError by remember { mutableStateOf<String?>(null) }
@@ -187,6 +194,43 @@ fun PinLockScreen(
     var newPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
     var resetError by remember { mutableStateOf<String?>(null) }
+
+    val biometricStatus = remember(biometricEnabled) {
+        if (biometricEnabled) BiometricHelper.checkStatus(context) else BiometricStatus.UNAVAILABLE
+    }
+    val launchBiometricPrompt: () -> Unit = {
+        biometricError = null
+        val activity = BiometricHelper.findFragmentActivity(context)
+        if (activity == null) {
+            biometricError = if (isBn) "ফিঙ্গারপ্রিন্ট চালু করা যায়নি।" else "Unable to launch fingerprint prompt."
+        } else if (biometricStatus != BiometricStatus.AVAILABLE) {
+            biometricError = when (biometricStatus) {
+                BiometricStatus.NONE_ENROLLED -> if (isBn) "ফোনের সেটিংসে কোনো ফিঙ্গারপ্রিন্ট যুক্ত করা নেই।" else "No fingerprint enrolled on this device."
+                else -> if (isBn) "এই ডিভাইসে ফিঙ্গারপ্রিন্ট সেন্সর পাওয়া যায়নি।" else "Biometric sensor unavailable on this device."
+            }
+        } else {
+            BiometricHelper.showPrompt(
+                activity = activity,
+                title = if (isBn) "পারিবারিক অর্থ আনলক করুন" else "Unlock Family Finance",
+                subtitle = if (isBn) "অ্যাপটি খুলতে ফিঙ্গারপ্রিন্ট ব্যবহার করুন" else "Use your fingerprint to unlock",
+                negativeButtonText = if (pinEnabled) {
+                    if (isBn) "পিন ব্যবহার করুন" else "Use PIN"
+                } else {
+                    if (isBn) "বাতিল" else "Cancel"
+                },
+                onSuccess = onBiometricUnlock,
+                onError = { msg -> biometricError = msg },
+                onCancel = {}
+            )
+        }
+    }
+
+    LaunchedEffect(biometricEnabled, step) {
+        if (biometricEnabled && step == PinLockStep.LOCKED && biometricStatus == BiometricStatus.AVAILABLE) {
+            delay(200L)
+            launchBiometricPrompt()
+        }
+    }
 
     LaunchedEffect(cooldownSeconds) {
         if (cooldownSeconds > 0) {
@@ -216,93 +260,142 @@ fun PinLockScreen(
             when (step) {
                 PinLockStep.LOCKED -> {
                     Icon(
-                        Icons.Outlined.Lock,
+                        if (biometricEnabled && !pinEnabled) Icons.Outlined.Fingerprint else Icons.Outlined.Lock,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(56.dp)
                     )
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        text = if (isBn) "পিন দিয়ে আনলক করুন" else "Enter PIN to Unlock",
+                        text = when {
+                            pinEnabled && biometricEnabled -> if (isBn) "পিন বা ফিঙ্গারপ্রিন্ট দিয়ে আনলক করুন" else "Unlock with PIN or Fingerprint"
+                            biometricEnabled -> if (isBn) "ফিঙ্গারপ্রিন্ট দিয়ে আনলক করুন" else "Unlock with Fingerprint"
+                            else -> if (isBn) "পিন দিয়ে আনলক করুন" else "Enter PIN to Unlock"
+                        },
                         style = MaterialTheme.typography.headlineSmall,
                         textAlign = TextAlign.Center
                     )
-                    Spacer(Modifier.height(20.dp))
-                    OutlinedTextField(
-                        value = pin,
-                        onValueChange = {
-                            if (it.length <= 6 && it.all(Char::isDigit)) {
-                                pin = it
-                                wrong = false
-                            }
-                        },
-                        label = { Text(if (isBn) "৪-৬ ডিজিটের পিন" else "4-6 digit PIN") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        singleLine = true,
-                        isError = wrong,
-                        enabled = cooldownSeconds == 0,
-                        modifier = Modifier.fillMaxWidth().testTag("pin_lock_input")
-                    )
-                    if (cooldownSeconds > 0) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            if (isBn) "অনেকবার ভুল পিন দেওয়া হয়েছে। $cooldownSeconds সেকেন্ড পর আবার চেষ্টা করুন।"
-                            else "Too many wrong attempts. Try again in ${cooldownSeconds}s.",
-                            color = MaterialTheme.financeColors.expense,
-                            style = MaterialTheme.typography.bodySmall,
-                            textAlign = TextAlign.Center
+                    if (pinEnabled) {
+                        Spacer(Modifier.height(20.dp))
+                        OutlinedTextField(
+                            value = pin,
+                            onValueChange = {
+                                if (it.length <= 6 && it.all(Char::isDigit)) {
+                                    pin = it
+                                    wrong = false
+                                }
+                            },
+                            label = { Text(if (isBn) "৪-৬ ডিজিটের পিন" else "4-6 digit PIN") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            singleLine = true,
+                            isError = wrong,
+                            enabled = cooldownSeconds == 0,
+                            modifier = Modifier.fillMaxWidth().testTag("pin_lock_input")
                         )
-                    } else if (wrong) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            if (isBn) "ভুল পিন! আবার চেষ্টা করুন।" else "Incorrect PIN. Try again.",
-                            color = MaterialTheme.financeColors.expense,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    Spacer(Modifier.height(18.dp))
-                    Button(
-                        onClick = {
-                            if (cooldownSeconds == 0) {
-                                if (onVerify(pin)) {
-                                    failedAttempts = 0
-                                } else {
-                                    wrong = true
-                                    pin = ""
-                                    failedAttempts += 1
-                                    if (failedAttempts >= 5) {
-                                        cooldownSeconds = 30
+                        if (cooldownSeconds > 0) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                if (isBn) "অনেকবার ভুল পিন দেওয়া হয়েছে। $cooldownSeconds সেকেন্ড পর আবার চেষ্টা করুন।"
+                                else "Too many wrong attempts. Try again in ${cooldownSeconds}s.",
+                                color = MaterialTheme.financeColors.expense,
+                                style = MaterialTheme.typography.bodySmall,
+                                textAlign = TextAlign.Center
+                            )
+                        } else if (wrong) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                if (isBn) "ভুল পিন! আবার চেষ্টা করুন।" else "Incorrect PIN. Try again.",
+                                color = MaterialTheme.financeColors.expense,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Spacer(Modifier.height(18.dp))
+                        Button(
+                            onClick = {
+                                if (cooldownSeconds == 0) {
+                                    if (onVerify(pin)) {
                                         failedAttempts = 0
+                                    } else {
+                                        wrong = true
+                                        pin = ""
+                                        failedAttempts += 1
+                                        if (failedAttempts >= 5) {
+                                            cooldownSeconds = 30
+                                            failedAttempts = 0
+                                        }
                                     }
                                 }
-                            }
-                        },
-                        enabled = pin.length >= 4 && cooldownSeconds == 0,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().height(50.dp).testTag("pin_unlock_button")
-                    ) {
-                        Text(if (isBn) "আনলক করুন" else "Unlock")
+                            },
+                            enabled = pin.length >= 4 && cooldownSeconds == 0,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().height(50.dp).testTag("pin_unlock_button")
+                        ) {
+                            Text(if (isBn) "আনলক করুন" else "Unlock")
+                        }
                     }
-                    Spacer(Modifier.height(8.dp))
-                    TextButton(
-                        onClick = {
-                            wrong = false
-                            recoveryError = null
-                            step = PinLockStep.RECOVERY_VERIFY
-                        },
-                        modifier = Modifier.height(48.dp).testTag("forgot_pin_button")
-                    ) {
-                        Icon(
-                            Icons.Outlined.LockReset,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (isBn) "পিন ভুলে গেছেন?" else "Forgot PIN?",
-                            fontWeight = FontWeight.SemiBold
-                        )
+
+                    if (biometricEnabled) {
+                        Spacer(Modifier.height(if (pinEnabled) 12.dp else 24.dp))
+                        if (pinEnabled) {
+                            OutlinedButton(
+                                onClick = launchBiometricPrompt,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().height(50.dp).testTag("biometric_unlock_button")
+                            ) {
+                                Icon(Icons.Outlined.Fingerprint, contentDescription = null, modifier = Modifier.size(22.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (isBn) "ফিঙ্গারপ্রিন্ট দিয়ে আনলক করুন" else "Unlock with Fingerprint",
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        } else {
+                            Button(
+                                onClick = launchBiometricPrompt,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().height(50.dp).testTag("biometric_unlock_button")
+                            ) {
+                                Icon(Icons.Outlined.Fingerprint, contentDescription = null, modifier = Modifier.size(22.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (isBn) "ফিঙ্গারপ্রিন্ট দিয়ে আনলক করুন" else "Unlock with Fingerprint",
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        if (!biometricError.isNullOrBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                biometricError.orEmpty(),
+                                color = MaterialTheme.financeColors.expense,
+                                style = MaterialTheme.typography.bodySmall,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+
+                    if (pinEnabled) {
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(
+                            onClick = {
+                                wrong = false
+                                recoveryError = null
+                                step = PinLockStep.RECOVERY_VERIFY
+                            },
+                            modifier = Modifier.height(48.dp).testTag("forgot_pin_button")
+                        ) {
+                            Icon(
+                                Icons.Outlined.LockReset,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (isBn) "পিন ভুলে গেছেন?" else "Forgot PIN?",
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
 
